@@ -163,9 +163,9 @@ not exposed on the network.
 For example, with a Lutris Wine runner:
 
 ```bash
-WINE_BIN="$HOME/.local/share/lutris/runners/wine/wine-ge-8-26-x86_64/bin/wine" \\
-WINEPREFIX="$HOME/Games/octowow/prefix" \\
-OCTO_UPDATER_EXE="$HOME/Games/Octo-updater/OctoWoW/OctoUpdater.exe" \\
+WINE_BIN="$HOME/.local/share/lutris/runners/wine/wine-ge-8-26-x86_64/bin/wine" \
+WINEPREFIX="$HOME/Games/octowow/prefix" \
+OCTO_UPDATER_EXE="$HOME/Games/Octo-updater/OctoWoW/OctoUpdater.exe" \
 ./OctoUpdater-Linux.sh
 ```
 
