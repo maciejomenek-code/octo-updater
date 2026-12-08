@@ -2406,6 +2406,8 @@ def _run_git(args: list, timeout=120):
 
 def _git_remote_sha(git_url: str, pin: str | None) -> str:
     """Resolve a branch/tag (or default HEAD) through the user's SSH setup."""
+    if pin and re.fullmatch(r"[0-9a-fA-F]{40,64}", pin):
+        return pin.lower()
     query = pin or "HEAD"
     output = _run_git(["ls-remote", git_url, query], timeout=60)
     matches = []
