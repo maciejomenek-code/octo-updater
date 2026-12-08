@@ -2411,8 +2411,8 @@ def _github_archive(owner: str, repo: str, sha: str) -> bytes:
                             allowed_hosts={"api.github.com"}) as response:
             return response.read()
     except Exception as e:
-        import urllib.error
-        if isinstance(e, urllib.error.HTTPError):
+        from urllib.error import HTTPError
+        if isinstance(e, HTTPError):
             if e.code in (401, 403):
                 raise RuntimeError(
                     "GitHub denied access. Check token validity and Contents: "
