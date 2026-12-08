@@ -61,8 +61,13 @@ Invalid values are clamped; Apply/Reset appear only when something changed.
 
 ### Addons
 
-- Installs addons directly from Git hosts (**GitHub, GitLab, Gitea, Codeberg**)
+- Installs public addons from Git hosts (**GitHub, GitLab, Gitea, Codeberg**)
   by downloading the repo archive pinned to a commit SHA — no Git client needed.
+- Supports private addon repositories over **SSH** using the system Git client.
+  The updater inherits the user's SSH configuration, `ssh-agent`,
+  `~/.ssh/config` and `known_hosts`; no token or private key is stored
+  by Octo Updater. Use a URL such as `git@github.com:OWNER/REPO.git`
+  or `ssh://git@github.com/OWNER/REPO.git`.
 - Curated **recommended** list plus everything from the server catalog.
 - **Add custom git addon** dialog for any allowed host; a custom addon is
   never silently overridden by a same-named recommended one.
@@ -117,6 +122,9 @@ verification/updates.
   library, and will also use [`certifi`](https://pypi.org/project/certifi/) if
   installed, for more robust TLS verification on machines with an out-of-date
   root store (otherwise falls back to the system trust store).
+- **Git** is required only for private addons installed over SSH. Git must be
+  available on PATH, and the SSH key must already be authorized for the private
+  repository. Public HTTPS addon installs continue to work without Git.
 - The prebuilt `OctoUpdater.exe` needs nothing installed. `aria2c` is
   downloaded automatically the first time a game update runs.
 
