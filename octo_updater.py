@@ -2396,8 +2396,6 @@ def _run_git(args: list, timeout=120):
         raise RuntimeError("Git operation timed out") from e
     if result.returncode:
         detail = (result.stderr or result.stdout or "").strip()
-        # Git may echo the remote URL; redact it in case a user supplied an
-        # unusual URL containing credentials (SSH URLs normally do not).
         if detail:
             detail = detail[-1200:]
         raise RuntimeError(detail or f"Git exited with code {result.returncode}")
@@ -2521,7 +2519,12 @@ def addon_remote_sha(git_url: str, branch=None, ref=None,
 
     pin = ref or branch          # explicit branch/ref when the caller has one
     if _is_ssh_git_url(git_url):
-        sha = _git_remote_sha(git_url, pin)
+        try:
+            sha = _git_remote_sha(git_url, pin)
+        except Exception as e:
+            if raise_errors:
+                raise RuntimeError(str(e)) from e
+            return None
         update_config(lambda c: c.setdefault("addon_sha_cache", {}).__setitem__(
             key, {"timestamp": now, "sha": sha}))
         return sha
