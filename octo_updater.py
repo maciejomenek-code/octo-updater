@@ -5382,7 +5382,8 @@ class OctoUpdaterApp(tk.Tk):
                         raise RuntimeError("Addon URL is not from an "
                                            "allowed git host")
                     sha = addon_remote_sha(rec["git"], rec.get("branch"),
-                                           rec.get("ref"), raise_errors=True)
+                                           rec.get("ref"), force=True,
+                                           raise_errors=True)
                     if not sha:
                         raise RuntimeError("Could not resolve remote commit")
                     install_addon_files(client, rec["folder"], rec["git"], sha)
