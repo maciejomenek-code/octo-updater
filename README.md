@@ -63,11 +63,13 @@ Invalid values are clamped; Apply/Reset appear only when something changed.
 
 - Installs public addons from Git hosts (**GitHub, GitLab, Gitea, Codeberg**)
   by downloading the repo archive pinned to a commit SHA — no Git client needed.
-- Supports private addon repositories over **SSH** using the system Git client.
-  The updater inherits the user's SSH configuration, `ssh-agent`,
-  `~/.ssh/config` and `known_hosts`; no token or private key is stored
-  by Octo Updater. Use a URL such as `git@github.com:OWNER/REPO.git`
-  or `ssh://git@github.com/OWNER/REPO.git`.
+- Supports private addon repositories over **SSH**. Use a URL such as
+  `git@github.com:OWNER/REPO.git` or
+  `ssh://git@github.com/OWNER/REPO.git`. On native Windows, the updater uses
+  system Git. On Linux under Wine, launch it with `OctoUpdater-Linux.sh`:
+  a small host-side helper uses Linux Git and the current user's SSH agent,
+  `~/.ssh/config`, keys and `known_hosts`. No token or private key is stored
+  by Octo Updater.
 - Curated **recommended** list plus everything from the server catalog.
 - **Add custom git addon** dialog for any allowed host; a custom addon is
   never silently overridden by a same-named recommended one.
@@ -122,9 +124,10 @@ verification/updates.
   library, and will also use [`certifi`](https://pypi.org/project/certifi/) if
   installed, for more robust TLS verification on machines with an out-of-date
   root store (otherwise falls back to the system trust store).
-- **Git** is required only for private addons installed over SSH. Git must be
-  available on PATH, and the SSH key must already be authorized for the private
-  repository. Public HTTPS addon installs continue to work without Git.
+- **Git** is required for private addons installed over SSH. On native
+  Windows it must be available on PATH. On Linux/Wine, host Git and Python 3
+  must be installed; use the supplied Linux launcher so SSH runs outside Wine.
+  Public HTTPS addon installs continue to work without Git.
 - The prebuilt `OctoUpdater.exe` needs nothing installed. `aria2c` is
   downloaded automatically the first time a game update runs.
 
@@ -146,6 +149,27 @@ python octo_updater.py
 ```
 
 The updater keeps its data in a per-user app-data folder.
+
+### Linux via Wine (SSH addon support)
+
+Keep `octo_git_bridge.py` and `OctoUpdater-Linux.sh` together. Set
+`OCTO_UPDATER_EXE` to the installed `OctoUpdater.exe` if it is in another
+directory, then launch the shell script instead of starting the EXE directly.
+The script starts a loopback-only helper for the lifetime of the updater;
+the helper inherits the current shell's SSH agent and uses the host Git/SSH
+configuration. The helper is protected by a random per-launch token and is
+not exposed on the network.
+
+For example, with a Lutris Wine runner:
+
+```bash
+WINE_BIN="$HOME/.local/share/lutris/runners/wine/wine-ge-8-26-x86_64/bin/wine" \\
+WINEPREFIX="$HOME/Games/octowow/prefix" \\
+OCTO_UPDATER_EXE="$HOME/Games/Octo-updater/OctoWoW/OctoUpdater.exe" \\
+./OctoUpdater-Linux.sh
+```
+
+Make the launcher executable once with `chmod +x OctoUpdater-Linux.sh`.
 
 ---
 
