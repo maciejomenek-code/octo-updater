@@ -2237,10 +2237,10 @@ def _same_git_repo(a, b) -> bool:
         return (u[:-4] if u.endswith(".git") else u).lower()
     return norm(a) == norm(b)
 
-ADDON_GIT_HOSTS = ("github.com", "gitlab.com", "gitea.com", "codeberg.org", "git.octowow.st")
+ADDON_GIT_HOSTS = ("github.com", "gitlab.com", "gitea.com", "codeberg.org", "octowow.st")
 
 ADDON_ZIP_HOSTS = {"github.com", "codeload.github.com", "gitlab.com",
-                   "gitea.com", "codeberg.org", "git.octowow.st"}
+                   "gitea.com", "codeberg.org", "octowow.st"}
 
 
 def addons_path(client_dir: str) -> str:
