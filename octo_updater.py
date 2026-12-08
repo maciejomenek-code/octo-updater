@@ -59,6 +59,7 @@ def _default_app_data_dir() -> str:
 APP_DATA_DIR = _default_app_data_dir()
 
 CONFIG_FILE = os.path.join(APP_DATA_DIR, "config.json")
+GITHUB_TOKEN_FILE = os.path.join(APP_DATA_DIR, "github_token.txt")
 
 # First-run default game folder, anchored to the app dir (not the CWD).
 DEFAULT_GAME_DIR = os.path.join(APP_DIR, "OctoWoW")
@@ -184,7 +185,16 @@ class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
     URL (against a tampered API response), which secure_urlopen still does."""
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         _check_url(newurl, None)   # HTTPS-only, no host check
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        # Never forward a bearer credential to a different host. GitHub's
+        # archive API returns a signed CDN URL, which does not need the PAT.
+        if redirected is not None:
+            old_host = (urlsplit(req.full_url).netloc or "").lower()
+            new_host = (urlsplit(newurl).netloc or "").lower()
+            if old_host != new_host:
+                redirected.remove_header("Authorization")
+                redirected.remove_header("Proxy-Authorization")
+        return redirected
 
 
 # Shared opener with the hardened TLS context and the HTTPS-only redirect
@@ -2247,15 +2257,29 @@ def addons_path(client_dir: str) -> str:
     return os.path.join(client_dir, "Interface", "AddOns")
 
 
-def is_allowed_git_url(url: str) -> bool:
+def _git_url_parts(url: str):
+    """Return (scheme, host, path) for an HTTPS Git URL."""
     try:
         parts = urlsplit(url)
+        if (parts.scheme != "https" or parts.username or parts.password
+                or parts.query or parts.fragment
+                or parts.port not in (None, 443)):
+            return None
+        return "https", (parts.hostname or "").lower(), parts.path
     except ValueError:
+        return None
+
+
+def is_allowed_git_url(url: str) -> bool:
+    parsed = _git_url_parts(url)
+    if not parsed:
         return False
-    if parts.scheme != "https":
+    scheme, host, path = parsed
+    if scheme != "https" or not path:
         return False
-    host = (parts.hostname or "").lower()
-    return any(host == h or host.endswith("." + h) for h in ADDON_GIT_HOSTS)
+    if not any(host == h or host.endswith("." + h) for h in ADDON_GIT_HOSTS):
+        return False
+    return len([part for part in path.split("/") if part]) >= 2
 
 
 def _slim_addon_catalog(catalog: list) -> list:
@@ -2336,17 +2360,19 @@ def strip_wow_colors(text: str) -> str:
 
 def _git_parts(git_url: str):
     """→ (kind, repo_url, owner, repo, api_base); kind ∈ github/gitlab/gitea.
-    Handles path prefixes like octowow.st/git/<owner>/<repo>."""
-    parts = urlsplit(git_url)
-    host  = (parts.hostname or "").lower()
-    segs  = [s for s in parts.path.split("/") if s]
+    Handles HTTPS URLs, including path prefixes like octowow.st/git/<owner>/<repo>."""
+    parsed = _git_url_parts(git_url)
+    if not parsed:
+        raise ValueError(f"Unsupported git URL: {git_url}")
+    _scheme, host, path = parsed
+    segs = [s for s in path.split("/") if s]
     if len(segs) < 2:
         raise ValueError(f"Unsupported git URL: {git_url}")
     owner, repo = segs[-2], segs[-1]
     if repo.endswith(".git"):
         repo = repo[:-4]
-    prefix   = "/".join(segs[:-2])
-    origin   = f"https://{parts.netloc}"
+    prefix = "/".join(segs[:-2])
+    origin = f"https://{host}"
     repo_url = origin + (f"/{prefix}" if prefix else "") + f"/{owner}/{repo}"
     if host == "github.com" or host.endswith(".github.com"):
         return "github", repo_url, owner, repo, GITHUB_API
@@ -2356,10 +2382,71 @@ def _git_parts(git_url: str):
     return "gitea", repo_url, owner, repo, api
 
 
-def _api_json(url: str, timeout=10):
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
+def _github_token() -> str | None:
+    """Read the optional GitHub PAT from its dedicated local file."""
+    try:
+        with open(GITHUB_TOKEN_FILE, "r", encoding="utf-8") as f:
+            return f.read().strip() or None
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise RuntimeError("Could not read the GitHub token file") from e
+
+
+def _github_api_headers() -> dict:
+    headers = {"Accept": "application/vnd.github+json"}
+    token = _github_token()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _api_json(url: str, timeout=10, headers=None):
+    request_headers = {"User-Agent": UA}
+    if headers:
+        request_headers.update(headers)
+    req = urllib.request.Request(url, headers=request_headers)
     with secure_urlopen(req, timeout=timeout) as r:
         return json.load(r)
+
+
+def _github_archive(owner: str, repo: str, sha: str) -> bytes:
+    """Download a GitHub repository snapshot, authenticating only if configured."""
+    url = f"{GITHUB_API}/repos/{owner}/{repo}/zipball/{sha}"
+    req = urllib.request.Request(
+        url, headers={"User-Agent": UA, **_github_api_headers()})
+    try:
+        with secure_urlopen(req, timeout=120,
+                            allowed_hosts={"api.github.com"}) as response:
+            return response.read()
+    except Exception as e:
+        from urllib.error import HTTPError
+        if isinstance(e, HTTPError):
+            if e.code in (401, 403):
+                raise RuntimeError(
+                    "GitHub denied access. Check token validity and Contents: "
+                    "read permission for this repository.") from e
+            if e.code == 404:
+                raise RuntimeError(
+                    "GitHub could not find this repository or commit. For a "
+                    "private repository, configure github_token.txt with a "
+                    "fine-grained token that has Contents: read access.") from e
+        raise
+
+
+def _github_access_error(e: Exception) -> str:
+    import urllib.error
+    if isinstance(e, urllib.error.HTTPError) and e.code == 404:
+        if not _github_token():
+            return ("GitHub returned 404. If this repository is private, add "
+                    "a fine-grained token to github_token.txt with Contents: "
+                    "read access.")
+        return ("GitHub returned 404. Check the repository/ref and confirm "
+                "the token has Contents: read access to this repository.")
+    if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403):
+        return ("GitHub denied access. Check token validity, repository "
+                "selection and Contents: read permission.")
+    return _describe_net_error(e)
 
 
 def _describe_net_error(e: Exception) -> str:
@@ -2367,7 +2454,7 @@ def _describe_net_error(e: Exception) -> str:
     import urllib.error
     if isinstance(e, urllib.error.HTTPError):
         if e.code == 403:
-            return "API rate limit exceeded — try again in 1 hour"
+            return "GitHub denied access or the API rate limit was exceeded"
         if e.code == 404:
             return "repository or branch not found"
         host = (e.url or "").split("/")[2] if (e.url or "").count("/") >= 2 \
@@ -2408,17 +2495,21 @@ def addon_remote_sha(git_url: str, branch=None, ref=None,
         if entry and (now - entry.get("timestamp", 0)) < ADDON_SHA_CACHE_TTL:
             return entry.get("sha")
 
-    kind, _repo_url, owner, repo, api = _git_parts(git_url)
     pin = ref or branch          # explicit branch/ref when the caller has one
+    kind, _repo_url, owner, repo, api = _git_parts(git_url)
     sha = None
     try:
         if kind == "github":
+            headers = _github_api_headers()
             if pin:
+                from urllib.parse import quote
                 sha = _api_json(
-                    f"{api}/repos/{owner}/{repo}/commits/{pin}").get("sha")
+                    f"{api}/repos/{owner}/{repo}/commits/{quote(pin, safe='')}",
+                    headers=headers).get("sha")
             else:
                 lst = _api_json(
-                    f"{api}/repos/{owner}/{repo}/commits?per_page=1")
+                    f"{api}/repos/{owner}/{repo}/commits?per_page=1",
+                    headers=headers)
                 sha = lst[0].get("sha") if lst else None
         elif kind == "gitlab":
             from urllib.parse import quote
@@ -2437,7 +2528,8 @@ def addon_remote_sha(git_url: str, branch=None, ref=None,
             sha = lst[0].get("sha") if lst else None
     except Exception as e:
         if raise_errors:
-            raise RuntimeError(_describe_net_error(e)) from e
+            message = _github_access_error(e) if kind == "github" else _describe_net_error(e)
+            raise RuntimeError(message) from e
         return None
     if sha:
         update_config(lambda c: c.setdefault("addon_sha_cache", {}).__setitem__(
@@ -2474,14 +2566,17 @@ def _rmtree_force(path):
 
 
 def install_addon_files(client_dir: str, folder: str, git_url: str, sha: str):
-    """Download the repo archive at `sha` and unpack it into
-    Interface/AddOns/<folder>, atomically replacing any existing copy."""
-    url = addon_zip_url(git_url, sha)
+    """Install a pinned repo snapshot using a hosted ZIP archive."""
+    kind, _repo_url, owner, repo, _api = _git_parts(git_url)
     log(f"  Downloading {folder} @ {sha[:10]}…")
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with secure_urlopen(req, timeout=120,
-                        allowed_hosts=ADDON_ZIP_HOSTS) as r:
-        data = r.read()
+    if kind == "github":
+        data = _github_archive(owner, repo, sha)
+    else:
+        url = addon_zip_url(git_url, sha)
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        with secure_urlopen(req, timeout=120,
+                            allowed_hosts=ADDON_ZIP_HOSTS) as r:
+            data = r.read()
 
     import zipfile
     import io
@@ -5390,7 +5485,8 @@ class OctoUpdaterApp(tk.Tk):
                  highlightcolor=C_GOLD).pack(fill="x", ipady=self._px(7),
                                              pady=(self._px(6), self._px(6)))
         tk.Label(body,
-                 text="Allowed hosts: " + ", ".join(ADDON_GIT_HOSTS),
+                 text=("Allowed hosts: " + ", ".join(ADDON_GIT_HOSTS)
+                       + "  |  HTTPS only; private GitHub repos use github_token.txt"),
                  font=("Segoe UI", 9), fg=C_TEXT_DIM, bg=P_BG).pack(anchor="w")
         err = tk.Label(body, text="", font=("Segoe UI", 9),
                        fg=C_ERR, bg=P_BG)
@@ -5398,12 +5494,14 @@ class OctoUpdaterApp(tk.Tk):
 
         def submit():
             url = url_var.get().strip().rstrip("/")
-            if url.endswith(".git"):
-                url = url[:-4]
             if not is_allowed_git_url(url):
-                err.configure(text="URL must be https from an allowed host.")
+                err.configure(text="Use HTTPS from an allowed host.")
                 return
-            folder = url.rsplit("/", 1)[-1]
+            parsed_url = _git_url_parts(url)
+            folder = (parsed_url[2].rstrip("/").rsplit("/", 1)[-1]
+                      if parsed_url else "")
+            if folder.endswith(".git"):
+                folder = folder[:-4]
             if not folder or folder in (".", "..") or "\\" in folder:
                 err.configure(text="Could not derive addon folder name.")
                 return

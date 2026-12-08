@@ -61,8 +61,12 @@ Invalid values are clamped; Apply/Reset appear only when something changed.
 
 ### Addons
 
-- Installs addons directly from Git hosts (**GitHub, GitLab, Gitea, Codeberg**)
+- Installs public addons from Git hosts (**GitHub, GitLab, Gitea, Codeberg**)
   by downloading the repo archive pinned to a commit SHA — no Git client needed.
+- Supports private **GitHub** addon repositories over HTTPS using an
+  optional fine-grained Personal Access Token. Store the token in
+  `github_token.txt` under the updater's per-user app-data directory. It is
+  never placed in repository URLs or logs. Public repositories need no token.
 - Curated **recommended** list plus everything from the server catalog.
 - **Add custom git addon** dialog for any allowed host; a custom addon is
   never silently overridden by a same-named recommended one.
@@ -117,6 +121,15 @@ verification/updates.
   library, and will also use [`certifi`](https://pypi.org/project/certifi/) if
   installed, for more robust TLS verification on machines with an out-of-date
   root store (otherwise falls back to the system trust store).
+- No Git client or Linux helper is required for private GitHub addons. Create
+  a fine-grained GitHub token with **Contents: read-only** access to the private
+  addon repositories you want to install. Save it as plain text in
+  `github_token.txt` inside the updater's app-data directory
+  (`%LOCALAPPDATA%\OctoUpdater\github_token.txt` on Windows). On Linux
+  under Wine, this is inside the Wine prefix's
+  `drive_c/users/<Wine-user>/AppData/Local/OctoUpdater/` directory. Restrict
+  the file to your user on Linux with `chmod 600 github_token.txt`.
+  Public repositories continue to work without a token.
 - The prebuilt `OctoUpdater.exe` needs nothing installed. `aria2c` is
   downloaded automatically the first time a game update runs.
 
@@ -138,6 +151,20 @@ python octo_updater.py
 ```
 
 The updater keeps its data in a per-user app-data folder.
+
+### Linux via Lutris / Wine
+
+Launch Octo Updater through Lutris as usual. For private GitHub addons, put
+`github_token.txt` in the Wine prefix's app-data directory:
+`drive_c/users/<Wine-user>/AppData/Local/OctoUpdater/`. Create the directory
+if it does not exist and restrict the token file on the Linux host:
+
+```bash
+find "$WINEPREFIX/drive_c/users" -path '*/AppData/Local/OctoUpdater/github_token.txt' -exec chmod 600 {} +
+```
+
+The updater reads the file directly under Wine. No separate launcher,
+host-side service, Git installation or SSH setup is needed.
 
 ---
 
