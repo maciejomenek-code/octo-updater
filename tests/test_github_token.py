@@ -51,6 +51,7 @@ class GitHubTokenTests(unittest.TestCase):
             path = f.name
         try:
             with patch.object(updater, "GITHUB_TOKEN_FILE", path), \
+                 patch.object(updater, "update_config"), \
                  patch.object(updater, "_api_json", return_value={"sha": "a" * 40}) as api:
                 self.assertEqual(updater.addon_remote_sha(
                     "https://github.com/owner/private-addon", branch="main",
