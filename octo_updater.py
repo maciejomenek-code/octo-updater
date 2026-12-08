@@ -2351,8 +2351,7 @@ def strip_wow_colors(text: str) -> str:
 
 def _git_parts(git_url: str):
     """→ (kind, repo_url, owner, repo, api_base); kind ∈ github/gitlab/gitea.
-    Handles HTTPS and SSH URLs, including path prefixes like
-    octowow.st/git/<owner>/<repo>."""
+    Handles HTTPS URLs, including path prefixes like octowow.st/git/<owner>/<repo>."""
     parsed = _git_url_parts(git_url)
     if not parsed:
         raise ValueError(f"Unsupported git URL: {git_url}")
@@ -5478,7 +5477,7 @@ class OctoUpdaterApp(tk.Tk):
                                              pady=(self._px(6), self._px(6)))
         tk.Label(body,
                  text=("Allowed hosts: " + ", ".join(ADDON_GIT_HOSTS)
-                       + "  |  SSH URLs supported (e.g. git@github.com:owner/repo.git)"),
+                       + "  |  HTTPS only; private GitHub repos use github_token.txt"),
                  font=("Segoe UI", 9), fg=C_TEXT_DIM, bg=P_BG).pack(anchor="w")
         err = tk.Label(body, text="", font=("Segoe UI", 9),
                        fg=C_ERR, bg=P_BG)
@@ -5487,7 +5486,7 @@ class OctoUpdaterApp(tk.Tk):
         def submit():
             url = url_var.get().strip().rstrip("/")
             if not is_allowed_git_url(url):
-                err.configure(text="Use HTTPS or SSH from an allowed host.")
+                err.configure(text="Use HTTPS from an allowed host.")
                 return
             parsed_url = _git_url_parts(url)
             folder = (parsed_url[2].rstrip("/").rsplit("/", 1)[-1]
