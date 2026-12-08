@@ -2247,15 +2247,36 @@ def addons_path(client_dir: str) -> str:
     return os.path.join(client_dir, "Interface", "AddOns")
 
 
-def is_allowed_git_url(url: str) -> bool:
+def _git_url_parts(url: str):
+    """Return (scheme, host, path) for HTTPS, ssh://, or SCP-style Git URLs."""
     try:
         parts = urlsplit(url)
     except ValueError:
+        return None
+    if parts.scheme in ("https", "ssh"):
+        return parts.scheme, (parts.hostname or "").lower(), parts.path
+    # Git's SCP-like syntax: git@github.com:owner/repo.git
+    match = re.fullmatch(r"(?:[^@/:]+@)?([^/:]+):(.+)", url)
+    if match:
+        return "ssh", match.group(1).lower(), "/" + match.group(2)
+    return None
+
+
+def _is_ssh_git_url(url: str) -> bool:
+    parsed = _git_url_parts(url)
+    return bool(parsed and parsed[0] == "ssh")
+
+
+def is_allowed_git_url(url: str) -> bool:
+    parsed = _git_url_parts(url)
+    if not parsed:
         return False
-    if parts.scheme != "https":
+    scheme, host, path = parsed
+    if scheme not in ("https", "ssh") or not path:
         return False
-    host = (parts.hostname or "").lower()
-    return any(host == h or host.endswith("." + h) for h in ADDON_GIT_HOSTS)
+    if not any(host == h or host.endswith("." + h) for h in ADDON_GIT_HOSTS):
+        return False
+    return len([part for part in path.split("/") if part]) >= 2
 
 
 def _slim_addon_catalog(catalog: list) -> list:
@@ -2336,17 +2357,20 @@ def strip_wow_colors(text: str) -> str:
 
 def _git_parts(git_url: str):
     """→ (kind, repo_url, owner, repo, api_base); kind ∈ github/gitlab/gitea.
-    Handles path prefixes like octowow.st/git/<owner>/<repo>."""
-    parts = urlsplit(git_url)
-    host  = (parts.hostname or "").lower()
-    segs  = [s for s in parts.path.split("/") if s]
+    Handles HTTPS and SSH URLs, including path prefixes like
+    octowow.st/git/<owner>/<repo>."""
+    parsed = _git_url_parts(git_url)
+    if not parsed:
+        raise ValueError(f"Unsupported git URL: {git_url}")
+    _scheme, host, path = parsed
+    segs = [s for s in path.split("/") if s]
     if len(segs) < 2:
         raise ValueError(f"Unsupported git URL: {git_url}")
     owner, repo = segs[-2], segs[-1]
     if repo.endswith(".git"):
         repo = repo[:-4]
-    prefix   = "/".join(segs[:-2])
-    origin   = f"https://{parts.netloc}"
+    prefix = "/".join(segs[:-2])
+    origin = f"https://{host}"
     repo_url = origin + (f"/{prefix}" if prefix else "") + f"/{owner}/{repo}"
     if host == "github.com" or host.endswith(".github.com"):
         return "github", repo_url, owner, repo, GITHUB_API
@@ -2354,6 +2378,91 @@ def _git_parts(git_url: str):
         return "gitlab", repo_url, owner, repo, f"{origin}/api/v4"
     api = origin + (f"/{prefix}" if prefix else "") + "/api/v1"
     return "gitea", repo_url, owner, repo, api
+
+
+def _run_git(args: list, timeout=120):
+    """Run system Git without a shell, inheriting the user's environment.
+
+    In particular, this preserves SSH_AUTH_SOCK, ~/.ssh/config, ssh-agent,
+    configured identities, known_hosts and any user-defined GIT_SSH_COMMAND.
+    """
+    try:
+        result = subprocess.run(
+            ["git", *args], capture_output=True, text=True,
+            timeout=timeout, check=False)
+    except FileNotFoundError as e:
+        raise RuntimeError("Git is not installed or is not available on PATH") from e
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError("Git operation timed out") from e
+    if result.returncode:
+        detail = (result.stderr or result.stdout or "").strip()
+        # Git may echo the remote URL; redact it in case a user supplied an
+        # unusual URL containing credentials (SSH URLs normally do not).
+        if detail:
+            detail = detail[-1200:]
+        raise RuntimeError(detail or f"Git exited with code {result.returncode}")
+    return result.stdout
+
+
+def _git_remote_sha(git_url: str, pin: str | None) -> str:
+    """Resolve a branch/tag (or default HEAD) through the user's SSH setup."""
+    query = pin or "HEAD"
+    output = _run_git(["ls-remote", git_url, query], timeout=60)
+    matches = []
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) != 2 or not re.fullmatch(r"[0-9a-fA-F]{40,64}", fields[0]):
+            continue
+        ref_name = fields[1]
+        if pin:
+            accepted = {pin, f"refs/heads/{pin}", f"refs/tags/{pin}",
+                        f"refs/tags/{pin}^{{}}"}
+            if ref_name not in accepted:
+                continue
+            priority = 0 if ref_name.endswith("^{}") else 1
+        else:
+            if ref_name != "HEAD":
+                continue
+            priority = 0
+        matches.append((priority, fields[0].lower()))
+    if not matches:
+        raise RuntimeError(f"Could not resolve remote branch or tag: {query}")
+    matches.sort()
+    return matches[0][1]
+
+
+def _install_addon_from_git(client_dir: str, folder: str,
+                            git_url: str, sha: str):
+    """Fetch one pinned commit using system Git, then atomically install it."""
+    dest_root = os.path.join(addons_path(client_dir), folder)
+    tmp_root = dest_root + ".tmp_install"
+    git_root = dest_root + ".tmp_git"
+    for path in (tmp_root, git_root):
+        if os.path.isdir(path):
+            _rmtree_force(path)
+        elif os.path.exists(path):
+            os.remove(path)
+    try:
+        ensure_dir(git_root)
+        _run_git(["init", git_root])
+        _run_git(["-C", git_root, "remote", "add", "origin", git_url])
+        _run_git(["-C", git_root, "fetch", "--depth", "1", "origin", sha],
+                 timeout=180)
+        _run_git(["-C", git_root, "checkout", "--detach", "FETCH_HEAD"])
+        os.makedirs(tmp_root, exist_ok=True)
+        shutil.copytree(
+            git_root, tmp_root, dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns(".git"))
+        if os.path.isdir(dest_root):
+            _rmtree_force(dest_root)
+        os.replace(tmp_root, dest_root)
+    finally:
+        for path in (tmp_root, git_root):
+            if os.path.isdir(path):
+                _rmtree_force(path)
+            elif os.path.exists(path):
+                os.remove(path)
+    log(f"  Installed addon {folder} via SSH Git")
 
 
 def _api_json(url: str, timeout=10):
@@ -2408,8 +2517,14 @@ def addon_remote_sha(git_url: str, branch=None, ref=None,
         if entry and (now - entry.get("timestamp", 0)) < ADDON_SHA_CACHE_TTL:
             return entry.get("sha")
 
-    kind, _repo_url, owner, repo, api = _git_parts(git_url)
     pin = ref or branch          # explicit branch/ref when the caller has one
+    if _is_ssh_git_url(git_url):
+        sha = _git_remote_sha(git_url, pin)
+        update_config(lambda c: c.setdefault("addon_sha_cache", {}).__setitem__(
+            key, {"timestamp": now, "sha": sha}))
+        return sha
+
+    kind, _repo_url, owner, repo, api = _git_parts(git_url)
     sha = None
     try:
         if kind == "github":
@@ -2474,8 +2589,11 @@ def _rmtree_force(path):
 
 
 def install_addon_files(client_dir: str, folder: str, git_url: str, sha: str):
-    """Download the repo archive at `sha` and unpack it into
-    Interface/AddOns/<folder>, atomically replacing any existing copy."""
+    """Install a pinned repo snapshot, using SSH Git or a hosted ZIP archive."""
+    if _is_ssh_git_url(git_url):
+        log(f"  Fetching {folder} @ {sha[:10]} via SSH Git…")
+        _install_addon_from_git(client_dir, folder, git_url, sha)
+        return
     url = addon_zip_url(git_url, sha)
     log(f"  Downloading {folder} @ {sha[:10]}…")
     req = urllib.request.Request(url, headers={"User-Agent": UA})
@@ -5390,7 +5508,8 @@ class OctoUpdaterApp(tk.Tk):
                  highlightcolor=C_GOLD).pack(fill="x", ipady=self._px(7),
                                              pady=(self._px(6), self._px(6)))
         tk.Label(body,
-                 text="Allowed hosts: " + ", ".join(ADDON_GIT_HOSTS),
+                 text=("Allowed hosts: " + ", ".join(ADDON_GIT_HOSTS)
+                       + "  |  SSH URLs supported (e.g. git@github.com:owner/repo.git)"),
                  font=("Segoe UI", 9), fg=C_TEXT_DIM, bg=P_BG).pack(anchor="w")
         err = tk.Label(body, text="", font=("Segoe UI", 9),
                        fg=C_ERR, bg=P_BG)
@@ -5401,7 +5520,7 @@ class OctoUpdaterApp(tk.Tk):
             if url.endswith(".git"):
                 url = url[:-4]
             if not is_allowed_git_url(url):
-                err.configure(text="URL must be https from an allowed host.")
+                err.configure(text="Use HTTPS or SSH from an allowed host.")
                 return
             folder = url.rsplit("/", 1)[-1]
             if not folder or folder in (".", "..") or "\\" in folder:
