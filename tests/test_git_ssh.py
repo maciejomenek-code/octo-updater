@@ -37,13 +37,13 @@ class GitUrlTests(unittest.TestCase):
 class SshRevisionTests(unittest.TestCase):
     def test_default_head_resolution(self):
         sha = "a" * 40
-        with patch.object(updater, "_run_git", return_value=sha + "\\tHEAD\\n"):
+        with patch.object(updater, "_run_git", return_value=sha + "\tHEAD\n"):
             self.assertEqual(updater._git_remote_sha(
                 "git@github.com:owner/repo.git", None), sha)
 
     def test_branch_resolution(self):
         sha = "b" * 40
-        output = sha + "\\trefs/heads/main\\n"
+        output = sha + "\trefs/heads/main\n"
         with patch.object(updater, "_run_git", return_value=output):
             self.assertEqual(updater._git_remote_sha(
                 "git@github.com:owner/repo.git", "main"), sha)
@@ -51,8 +51,8 @@ class SshRevisionTests(unittest.TestCase):
     def test_annotated_tag_prefers_peeled_commit(self):
         tag_object = "c" * 40
         commit = "d" * 40
-        output = (tag_object + "\\trefs/tags/v1\\n"
-                  + commit + "\\trefs/tags/v1^{}\\n")
+        output = (tag_object + "\trefs/tags/v1\n"
+                  + commit + "\trefs/tags/v1^{}\n")
         with patch.object(updater, "_run_git", return_value=output):
             self.assertEqual(updater._git_remote_sha(
                 "git@github.com:owner/repo.git", "v1"), commit)
@@ -60,7 +60,7 @@ class SshRevisionTests(unittest.TestCase):
     def test_bridge_revision_resolution(self):
         sha = "e" * 40
         with patch.object(bridge, "run_git",
-                          return_value=sha + "\\trefs/heads/main\\n"):
+                          return_value=sha + "\trefs/heads/main\n"):
             self.assertEqual(bridge.resolve_sha(
                 "git@github.com:owner/repo.git", "main"), sha)
 
