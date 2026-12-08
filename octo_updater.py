@@ -783,33 +783,89 @@ def read_pristine_wow(client_dir: str) -> bytes:
 
 
 def _ensure_torrent_junction(client_dir: str) -> str:
-    """Point <staging>/client at client_dir via an NTFS junction (no admin) so
-    aria2 writes the torrent's files straight into the real client dir. Returns
-    the staging dir to pass as aria2 --dir."""
-    staging = TORRENT_STAGING_DIR
-    ensure_dir(staging)
-    link   = os.path.join(staging, TORRENT_NAME)
-    target = os.path.abspath(client_dir)
+    """Expose client_dir as <staging>/client for aria2.
+
+    Windows uses an NTFS junction (no admin rights required). POSIX uses a
+    directory symlink. The created link is verified before aria2 is started;
+    failures include both paths and the underlying OS error.
+    """
+    staging = os.path.abspath(TORRENT_STAGING_DIR)
+    target = os.path.realpath(os.path.abspath(client_dir))
+    link = os.path.join(staging, TORRENT_NAME)
+
+    if not os.path.isdir(target):
+        raise RuntimeError(
+            "cannot prepare torrent download: game directory does not exist "
+            f"or is not accessible: {target}"
+        )
+
     try:
-        if os.path.isdir(link) and \
-                os.path.abspath(os.path.realpath(link)) == target:
-            return staging
-    except OSError:
-        pass
-    # remove a stale junction/link (rmdir drops the reparse point, not its
-    # target's contents) then recreate it
-    try:
-        os.rmdir(link)
-    except OSError:
+        ensure_dir(staging)
+    except OSError as exc:
+        raise RuntimeError(
+            f"cannot create torrent staging directory {staging}: {exc}"
+        ) from exc
+
+    def link_is_valid() -> bool:
         try:
-            os.remove(link)
+            return (os.path.isdir(link)
+                    and os.path.normcase(os.path.realpath(link))
+                    == os.path.normcase(target))
         except OSError:
-            pass
-    r = subprocess.run(["cmd", "/c", "mklink", "/J", link, target],
-                       capture_output=True, text=True, creationflags=_NO_WINDOW)
-    if not os.path.isdir(link):
-        raise RuntimeError("could not create download junction: "
-                           + (r.stderr or r.stdout or "").strip())
+            return False
+
+    if link_is_valid():
+        return staging
+
+    # Remove only the link/reparse point, never the directory it points to.
+    if os.path.lexists(link):
+        try:
+            if os.path.isdir(link):
+                os.rmdir(link)
+            else:
+                os.remove(link)
+        except OSError:
+            # POSIX cannot rmdir a symlink to a directory; unlink removes only
+            # the symlink itself. This is also a safe fallback for stale links.
+            try:
+                os.unlink(link)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"cannot remove stale torrent link {link}: {exc}"
+                ) from exc
+
+    link_errors = []
+    if os.name == "nt":
+        try:
+            result = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", link, target],
+                capture_output=True, text=True, creationflags=_NO_WINDOW,
+                check=False,
+            )
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout or
+                          f"mklink exited with code {result.returncode}").strip()
+                link_errors.append(f"Windows junction: {detail}")
+        except OSError as exc:
+            link_errors.append(f"Windows junction: {exc}")
+
+    # Native Linux/macOS, and a fallback for Windows environments where
+    # junction creation is unavailable (including some Wine configurations).
+    if not link_is_valid():
+        try:
+            if os.path.lexists(link):
+                os.unlink(link)
+            os.symlink(target, link, target_is_directory=True)
+        except OSError as exc:
+            link_errors.append(f"directory symlink: {exc}")
+
+    if not link_is_valid():
+        details = "; ".join(link_errors) or "created link does not resolve to target"
+        raise RuntimeError(
+            "could not prepare torrent download link. "
+            f"Staging: {staging}; target: {target}; details: {details}"
+        )
+
     return staging
 
 
