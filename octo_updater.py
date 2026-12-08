@@ -2402,6 +2402,37 @@ def _run_git(args: list, timeout=120):
     return result.stdout
 
 
+def _git_bridge_configured() -> bool:
+    return bool(os.environ.get("OCTO_UPDATER_GIT_BRIDGE_URL")
+                and os.environ.get("OCTO_UPDATER_GIT_BRIDGE_TOKEN"))
+
+
+def _git_bridge_request(action: str, payload: dict, timeout=180) -> bytes:
+    """Request SSH-backed Git work from the native Linux helper launched by
+    OctoUpdater-Linux.sh. The helper listens on loopback and requires a
+    per-launch bearer token; no remote service or credential storage is used.
+    """
+    base = os.environ.get("OCTO_UPDATER_GIT_BRIDGE_URL", "").rstrip("/")
+    token = os.environ.get("OCTO_UPDATER_GIT_BRIDGE_TOKEN", "")
+    if not base.startswith("http://127.0.0.1:"):
+        raise RuntimeError("Local Git bridge is not configured")
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base}/{action}", data=body, method="POST",
+        headers={"Content-Type": "application/json",
+                 "X-Octo-Git-Bridge-Token": token})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            return response.read()
+    except Exception as e:
+        detail = getattr(e, "read", lambda: b"")()
+        try:
+            message = json.loads(detail.decode("utf-8")).get("error")
+        except Exception:
+            message = None
+        raise RuntimeError(message or str(e)) from e
+
+
 def _git_remote_sha(git_url: str, pin: str | None) -> str:
     """Resolve a branch/tag (or default HEAD) through the user's SSH setup."""
     if pin and re.fullmatch(r"[0-9a-fA-F]{40,64}", pin):
@@ -2520,7 +2551,12 @@ def addon_remote_sha(git_url: str, branch=None, ref=None,
     pin = ref or branch          # explicit branch/ref when the caller has one
     if _is_ssh_git_url(git_url):
         try:
-            sha = _git_remote_sha(git_url, pin)
+            if _git_bridge_configured():
+                result = _git_bridge_request(
+                    "resolve", {"git_url": git_url, "pin": pin}, timeout=70)
+                sha = result.decode("ascii").strip()
+            else:
+                sha = _git_remote_sha(git_url, pin)
         except Exception as e:
             if raise_errors:
                 raise RuntimeError(str(e)) from e
@@ -2596,15 +2632,21 @@ def _rmtree_force(path):
 def install_addon_files(client_dir: str, folder: str, git_url: str, sha: str):
     """Install a pinned repo snapshot, using SSH Git or a hosted ZIP archive."""
     if _is_ssh_git_url(git_url):
-        log(f"  Fetching {folder} @ {sha[:10]} via SSH Git…")
-        _install_addon_from_git(client_dir, folder, git_url, sha)
-        return
-    url = addon_zip_url(git_url, sha)
-    log(f"  Downloading {folder} @ {sha[:10]}…")
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with secure_urlopen(req, timeout=120,
-                        allowed_hosts=ADDON_ZIP_HOSTS) as r:
-        data = r.read()
+        if _git_bridge_configured():
+            log(f"  Fetching {folder} @ {sha[:10]} via host SSH bridge…")
+            data = _git_bridge_request(
+                "archive", {"git_url": git_url, "sha": sha}, timeout=240)
+        else:
+            log(f"  Fetching {folder} @ {sha[:10]} via SSH Git…")
+            _install_addon_from_git(client_dir, folder, git_url, sha)
+            return
+    else:
+        url = addon_zip_url(git_url, sha)
+        log(f"  Downloading {folder} @ {sha[:10]}…")
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        with secure_urlopen(req, timeout=120,
+                            allowed_hosts=ADDON_ZIP_HOSTS) as r:
+            data = r.read()
 
     import zipfile
     import io
