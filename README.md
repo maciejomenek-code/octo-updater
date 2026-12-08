@@ -160,7 +160,7 @@ Launch Octo Updater through Lutris as usual. For private GitHub addons, put
 if it does not exist and restrict the token file on the Linux host:
 
 ```bash
-find "$WINEPREFIX/drive_c/users" -path '*/AppData/Local/OctoUpdater/github_token.txt' -exec chmod 600 {} \\;
+find "$WINEPREFIX/drive_c/users" -path '*/AppData/Local/OctoUpdater/github_token.txt' -exec chmod 600 {} +
 ```
 
 The updater reads the file directly under Wine. No separate launcher,
