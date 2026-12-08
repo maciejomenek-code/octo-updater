@@ -185,7 +185,16 @@ class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
     URL (against a tampered API response), which secure_urlopen still does."""
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         _check_url(newurl, None)   # HTTPS-only, no host check
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        # Never forward a bearer credential to a different host. GitHub's
+        # archive API returns a signed CDN URL, which does not need the PAT.
+        if redirected is not None:
+            old_host = (urlsplit(req.full_url).netloc or "").lower()
+            new_host = (urlsplit(newurl).netloc or "").lower()
+            if old_host != new_host:
+                redirected.remove_header("Authorization")
+                redirected.remove_header("Proxy-Authorization")
+        return redirected
 
 
 # Shared opener with the hardened TLS context and the HTTPS-only redirect
