@@ -27,6 +27,18 @@ class GitUrlTests(unittest.TestCase):
                 self.assertFalse(updater.is_allowed_git_url(url))
 
 
+class RedirectSecurityTests(unittest.TestCase):
+    def test_authorization_is_removed_on_cross_host_redirect(self):
+        handler = updater._HttpsOnlyRedirectHandler()
+        request = updater.urllib.request.Request(
+            "https://api.github.com/repos/owner/repo/zipball/main",
+            headers={"Authorization": "Bearer do-not-forward"})
+        redirected = handler.redirect_request(
+            request, None, 302, "Found", {},
+            "https://codeload.github.com/owner/repo/legacy.zip")
+        self.assertNotIn("Authorization", redirected.headers)
+
+
 class GitHubTokenTests(unittest.TestCase):
     def test_missing_token_means_anonymous_access(self):
         with patch.object(updater, "GITHUB_TOKEN_FILE", "/no/such/token/file"):
