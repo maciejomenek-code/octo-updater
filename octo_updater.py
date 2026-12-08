@@ -59,6 +59,7 @@ def _default_app_data_dir() -> str:
 APP_DATA_DIR = _default_app_data_dir()
 
 CONFIG_FILE = os.path.join(APP_DATA_DIR, "config.json")
+GITHUB_TOKEN_FILE = os.path.join(APP_DATA_DIR, "github_token.txt")
 
 # First-run default game folder, anchored to the app dir (not the CWD).
 DEFAULT_GAME_DIR = os.path.join(APP_DIR, "OctoWoW")
@@ -2248,23 +2249,16 @@ def addons_path(client_dir: str) -> str:
 
 
 def _git_url_parts(url: str):
-    """Return (scheme, host, path) for HTTPS, ssh://, or SCP-style Git URLs."""
+    """Return (scheme, host, path) for an HTTPS Git URL."""
     try:
         parts = urlsplit(url)
+        if (parts.scheme != "https" or parts.username or parts.password
+                or parts.query or parts.fragment
+                or parts.port not in (None, 443)):
+            return None
+        return "https", (parts.hostname or "").lower(), parts.path
     except ValueError:
         return None
-    if parts.scheme in ("https", "ssh"):
-        return parts.scheme, (parts.hostname or "").lower(), parts.path
-    # Git's SCP-like syntax: git@github.com:owner/repo.git
-    match = re.fullmatch(r"(?:[^@/:]+@)?([^/:]+):(.+)", url)
-    if match:
-        return "ssh", match.group(1).lower(), "/" + match.group(2)
-    return None
-
-
-def _is_ssh_git_url(url: str) -> bool:
-    parsed = _git_url_parts(url)
-    return bool(parsed and parsed[0] == "ssh")
 
 
 def is_allowed_git_url(url: str) -> bool:
@@ -2272,7 +2266,7 @@ def is_allowed_git_url(url: str) -> bool:
     if not parsed:
         return False
     scheme, host, path = parsed
-    if scheme not in ("https", "ssh") or not path:
+    if scheme != "https" or not path:
         return False
     if not any(host == h or host.endswith("." + h) for h in ADDON_GIT_HOSTS):
         return False
@@ -2380,126 +2374,71 @@ def _git_parts(git_url: str):
     return "gitea", repo_url, owner, repo, api
 
 
-def _run_git(args: list, timeout=120):
-    """Run system Git without a shell, inheriting the user's environment.
-
-    In particular, this preserves SSH_AUTH_SOCK, ~/.ssh/config, ssh-agent,
-    configured identities, known_hosts and any user-defined GIT_SSH_COMMAND.
-    """
+def _github_token() -> str | None:
+    """Read the optional GitHub PAT from its dedicated local file."""
     try:
-        result = subprocess.run(
-            ["git", *args], capture_output=True, text=True,
-            timeout=timeout, check=False)
-    except FileNotFoundError as e:
-        raise RuntimeError("Git is not installed or is not available on PATH") from e
-    except subprocess.TimeoutExpired as e:
-        raise RuntimeError("Git operation timed out") from e
-    if result.returncode:
-        detail = (result.stderr or result.stdout or "").strip()
-        if detail:
-            detail = detail[-1200:]
-        raise RuntimeError(detail or f"Git exited with code {result.returncode}")
-    return result.stdout
+        with open(GITHUB_TOKEN_FILE, "r", encoding="utf-8") as f:
+            return f.read().strip() or None
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise RuntimeError("Could not read the GitHub token file") from e
 
 
-def _git_bridge_configured() -> bool:
-    return bool(os.environ.get("OCTO_UPDATER_GIT_BRIDGE_URL")
-                and os.environ.get("OCTO_UPDATER_GIT_BRIDGE_TOKEN"))
+def _github_api_headers() -> dict:
+    headers = {"Accept": "application/vnd.github+json"}
+    token = _github_token()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
 
 
-def _git_bridge_request(action: str, payload: dict, timeout=180) -> bytes:
-    """Request SSH-backed Git work from the native Linux helper launched by
-    OctoUpdater-Linux.sh. The helper listens on loopback and requires a
-    per-launch bearer token; no remote service or credential storage is used.
-    """
-    base = os.environ.get("OCTO_UPDATER_GIT_BRIDGE_URL", "").rstrip("/")
-    token = os.environ.get("OCTO_UPDATER_GIT_BRIDGE_TOKEN", "")
-    if not base.startswith("http://127.0.0.1:"):
-        raise RuntimeError("Local Git bridge is not configured")
-    body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        f"{base}/{action}", data=body, method="POST",
-        headers={"Content-Type": "application/json",
-                 "X-Octo-Git-Bridge-Token": token})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
-            return response.read()
-    except Exception as e:
-        detail = getattr(e, "read", lambda: b"")()
-        try:
-            message = json.loads(detail.decode("utf-8")).get("error")
-        except Exception:
-            message = None
-        raise RuntimeError(message or str(e)) from e
-
-
-def _git_remote_sha(git_url: str, pin: str | None) -> str:
-    """Resolve a branch/tag (or default HEAD) through the user's SSH setup."""
-    if pin and re.fullmatch(r"[0-9a-fA-F]{40,64}", pin):
-        return pin.lower()
-    query = pin or "HEAD"
-    output = _run_git(["ls-remote", git_url, query], timeout=60)
-    matches = []
-    for line in output.splitlines():
-        fields = line.split()
-        if len(fields) != 2 or not re.fullmatch(r"[0-9a-fA-F]{40,64}", fields[0]):
-            continue
-        ref_name = fields[1]
-        if pin:
-            accepted = {pin, f"refs/heads/{pin}", f"refs/tags/{pin}",
-                        f"refs/tags/{pin}^{{}}"}
-            if ref_name not in accepted:
-                continue
-            priority = 0 if ref_name.endswith("^{}") else 1
-        else:
-            if ref_name != "HEAD":
-                continue
-            priority = 0
-        matches.append((priority, fields[0].lower()))
-    if not matches:
-        raise RuntimeError(f"Could not resolve remote branch or tag: {query}")
-    matches.sort()
-    return matches[0][1]
-
-
-def _install_addon_from_git(client_dir: str, folder: str,
-                            git_url: str, sha: str):
-    """Fetch one pinned commit using system Git, then atomically install it."""
-    dest_root = os.path.join(addons_path(client_dir), folder)
-    tmp_root = dest_root + ".tmp_install"
-    git_root = dest_root + ".tmp_git"
-    for path in (tmp_root, git_root):
-        if os.path.isdir(path):
-            _rmtree_force(path)
-        elif os.path.exists(path):
-            os.remove(path)
-    try:
-        ensure_dir(git_root)
-        _run_git(["init", git_root])
-        _run_git(["-C", git_root, "remote", "add", "origin", git_url])
-        _run_git(["-C", git_root, "fetch", "--depth", "1", "origin", sha],
-                 timeout=180)
-        _run_git(["-C", git_root, "checkout", "--detach", "FETCH_HEAD"])
-        os.makedirs(tmp_root, exist_ok=True)
-        shutil.copytree(
-            git_root, tmp_root, dirs_exist_ok=True,
-            ignore=shutil.ignore_patterns(".git"))
-        if os.path.isdir(dest_root):
-            _rmtree_force(dest_root)
-        os.replace(tmp_root, dest_root)
-    finally:
-        for path in (tmp_root, git_root):
-            if os.path.isdir(path):
-                _rmtree_force(path)
-            elif os.path.exists(path):
-                os.remove(path)
-    log(f"  Installed addon {folder} via SSH Git")
-
-
-def _api_json(url: str, timeout=10):
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
+def _api_json(url: str, timeout=10, headers=None):
+    request_headers = {"User-Agent": UA}
+    if headers:
+        request_headers.update(headers)
+    req = urllib.request.Request(url, headers=request_headers)
     with secure_urlopen(req, timeout=timeout) as r:
         return json.load(r)
+
+
+def _github_archive(owner: str, repo: str, sha: str) -> bytes:
+    """Download a GitHub repository snapshot, authenticating only if configured."""
+    url = f"{GITHUB_API}/repos/{owner}/{repo}/zipball/{sha}"
+    req = urllib.request.Request(
+        url, headers={"User-Agent": UA, **_github_api_headers()})
+    try:
+        with secure_urlopen(req, timeout=120,
+                            allowed_hosts={"api.github.com"}) as response:
+            return response.read()
+    except Exception as e:
+        import urllib.error
+        if isinstance(e, urllib.error.HTTPError):
+            if e.code in (401, 403):
+                raise RuntimeError(
+                    "GitHub denied access. Check token validity and Contents: "
+                    "read permission for this repository.") from e
+            if e.code == 404:
+                raise RuntimeError(
+                    "GitHub could not find this repository or commit. For a "
+                    "private repository, configure github_token.txt with a "
+                    "fine-grained token that has Contents: read access.") from e
+        raise
+
+
+def _github_access_error(e: Exception) -> str:
+    import urllib.error
+    if isinstance(e, urllib.error.HTTPError) and e.code == 404:
+        if not _github_token():
+            return ("GitHub returned 404. If this repository is private, add "
+                    "a fine-grained token to github_token.txt with Contents: "
+                    "read access.")
+        return ("GitHub returned 404. Check the repository/ref and confirm "
+                "the token has Contents: read access to this repository.")
+    if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403):
+        return ("GitHub denied access. Check token validity, repository "
+                "selection and Contents: read permission.")
+    return _describe_net_error(e)
 
 
 def _describe_net_error(e: Exception) -> str:
@@ -2507,7 +2446,7 @@ def _describe_net_error(e: Exception) -> str:
     import urllib.error
     if isinstance(e, urllib.error.HTTPError):
         if e.code == 403:
-            return "API rate limit exceeded — try again in 1 hour"
+            return "GitHub denied access or the API rate limit was exceeded"
         if e.code == 404:
             return "repository or branch not found"
         host = (e.url or "").split("/")[2] if (e.url or "").count("/") >= 2 \
@@ -2549,32 +2488,20 @@ def addon_remote_sha(git_url: str, branch=None, ref=None,
             return entry.get("sha")
 
     pin = ref or branch          # explicit branch/ref when the caller has one
-    if _is_ssh_git_url(git_url):
-        try:
-            if _git_bridge_configured():
-                result = _git_bridge_request(
-                    "resolve", {"git_url": git_url, "pin": pin}, timeout=70)
-                sha = result.decode("ascii").strip()
-            else:
-                sha = _git_remote_sha(git_url, pin)
-        except Exception as e:
-            if raise_errors:
-                raise RuntimeError(str(e)) from e
-            return None
-        update_config(lambda c: c.setdefault("addon_sha_cache", {}).__setitem__(
-            key, {"timestamp": now, "sha": sha}))
-        return sha
-
     kind, _repo_url, owner, repo, api = _git_parts(git_url)
     sha = None
     try:
         if kind == "github":
+            headers = _github_api_headers()
             if pin:
+                from urllib.parse import quote
                 sha = _api_json(
-                    f"{api}/repos/{owner}/{repo}/commits/{pin}").get("sha")
+                    f"{api}/repos/{owner}/{repo}/commits/{quote(pin, safe='')}",
+                    headers=headers).get("sha")
             else:
                 lst = _api_json(
-                    f"{api}/repos/{owner}/{repo}/commits?per_page=1")
+                    f"{api}/repos/{owner}/{repo}/commits?per_page=1",
+                    headers=headers)
                 sha = lst[0].get("sha") if lst else None
         elif kind == "gitlab":
             from urllib.parse import quote
@@ -2593,7 +2520,8 @@ def addon_remote_sha(git_url: str, branch=None, ref=None,
             sha = lst[0].get("sha") if lst else None
     except Exception as e:
         if raise_errors:
-            raise RuntimeError(_describe_net_error(e)) from e
+            message = _github_access_error(e) if kind == "github" else _describe_net_error(e)
+            raise RuntimeError(message) from e
         return None
     if sha:
         update_config(lambda c: c.setdefault("addon_sha_cache", {}).__setitem__(
@@ -2630,19 +2558,13 @@ def _rmtree_force(path):
 
 
 def install_addon_files(client_dir: str, folder: str, git_url: str, sha: str):
-    """Install a pinned repo snapshot, using SSH Git or a hosted ZIP archive."""
-    if _is_ssh_git_url(git_url):
-        if _git_bridge_configured():
-            log(f"  Fetching {folder} @ {sha[:10]} via host SSH bridge…")
-            data = _git_bridge_request(
-                "archive", {"git_url": git_url, "sha": sha}, timeout=240)
-        else:
-            log(f"  Fetching {folder} @ {sha[:10]} via SSH Git…")
-            _install_addon_from_git(client_dir, folder, git_url, sha)
-            return
+    """Install a pinned repo snapshot using a hosted ZIP archive."""
+    kind, _repo_url, owner, repo, _api = _git_parts(git_url)
+    log(f"  Downloading {folder} @ {sha[:10]}…")
+    if kind == "github":
+        data = _github_archive(owner, repo, sha)
     else:
         url = addon_zip_url(git_url, sha)
-        log(f"  Downloading {folder} @ {sha[:10]}…")
         req = urllib.request.Request(url, headers={"User-Agent": UA})
         with secure_urlopen(req, timeout=120,
                             allowed_hosts=ADDON_ZIP_HOSTS) as r:
