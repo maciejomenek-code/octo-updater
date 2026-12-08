@@ -5519,12 +5519,14 @@ class OctoUpdaterApp(tk.Tk):
 
         def submit():
             url = url_var.get().strip().rstrip("/")
-            if url.endswith(".git"):
-                url = url[:-4]
             if not is_allowed_git_url(url):
                 err.configure(text="Use HTTPS or SSH from an allowed host.")
                 return
-            folder = url.rsplit("/", 1)[-1]
+            parsed_url = _git_url_parts(url)
+            folder = (parsed_url[2].rstrip("/").rsplit("/", 1)[-1]
+                      if parsed_url else "")
+            if folder.endswith(".git"):
+                folder = folder[:-4]
             if not folder or folder in (".", "..") or "\\" in folder:
                 err.configure(text="Could not derive addon folder name.")
                 return
