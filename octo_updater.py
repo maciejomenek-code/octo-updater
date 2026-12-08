@@ -782,12 +782,13 @@ def read_pristine_wow(client_dir: str) -> bytes:
         return f.read()
 
 
-def _ensure_torrent_junction(client_dir: str) -> str:
+def _ensure_torrent_junction(client_dir: str) -> tuple:
     """Expose client_dir as <staging>/client for aria2.
 
     Windows uses an NTFS junction (no admin rights required). POSIX uses a
-    directory symlink. The created link is verified before aria2 is started;
-    failures include both paths and the underlying OS error.
+    directory symlink. If neither link type is available, aria2 downloads into
+    a normal staging directory and the completed files are copied into
+    client_dir. Returns (staging_dir, copy_back).
     """
     staging = os.path.abspath(TORRENT_STAGING_DIR)
     target = os.path.realpath(os.path.abspath(client_dir))
@@ -815,9 +816,20 @@ def _ensure_torrent_junction(client_dir: str) -> str:
             return False
 
     if link_is_valid():
-        return staging
+        return staging, False
 
-    # Remove only the link/reparse point, never the directory it points to.
+    # A real directory here means a previous run had to use the copy fallback.
+    # Keep its partial downloads so aria2 can resume them.
+    if os.path.isdir(link):
+        try:
+            real_link = os.path.normcase(os.path.abspath(os.path.realpath(link)))
+            absolute_link = os.path.normcase(os.path.abspath(link))
+            if real_link == absolute_link:
+                return staging, True
+        except OSError:
+            pass
+
+    # Remove a stale junction/link without touching its target's contents.
     if os.path.lexists(link):
         try:
             if os.path.isdir(link):
@@ -859,14 +871,27 @@ def _ensure_torrent_junction(client_dir: str) -> str:
         except OSError as exc:
             link_errors.append(f"directory symlink: {exc}")
 
-    if not link_is_valid():
-        details = "; ".join(link_errors) or "created link does not resolve to target"
-        raise RuntimeError(
-            "could not prepare torrent download link. "
-            f"Staging: {staging}; target: {target}; details: {details}"
-        )
+    if link_is_valid():
+        return staging, False
 
-    return staging
+    # Last-resort fallback: let aria2 work in a normal directory. Copy back
+    # only after a successful torrent run, retaining partial files for resume.
+    try:
+        if os.path.lexists(link):
+            if os.path.isdir(link):
+                os.rmdir(link)
+            else:
+                os.unlink(link)
+        os.makedirs(link, exist_ok=True)
+        return staging, True
+    except OSError as exc:
+        link_errors.append(f"staging-directory fallback: {exc}")
+
+    details = "; ".join(link_errors) or "created link does not resolve to target"
+    raise RuntimeError(
+        "could not prepare torrent download path. "
+        f"Staging: {staging}; target: {target}; details: {details}"
+    )
 
 
 _SIZE_UNITS = {"B": 1, "KiB": 1024, "MiB": 1024 ** 2,
@@ -936,7 +961,7 @@ def run_aria2c(client_dir, select_files=None, check_integrity=False,
     local .torrent if the user starts the update long after the verify."""
     global _active_aria2
     exe     = ensure_aria2c(log_fn)
-    staging = _ensure_torrent_junction(client_dir)
+    staging, copy_back = _ensure_torrent_junction(client_dir)
     args = [
         exe,
         f"--dir={staging}",
@@ -1006,6 +1031,18 @@ def run_aria2c(client_dir, select_files=None, check_integrity=False,
     code = proc.wait()
     if code != 0:
         raise RuntimeError(f"aria2c exited with code {code}")
+
+    if copy_back:
+        source_dir = os.path.join(staging, TORRENT_NAME)
+        try:
+            shutil.copytree(source_dir, client_dir, dirs_exist_ok=True,
+                            copy_function=shutil.copy2)
+            log_fn("Copied downloaded files from torrent staging into game directory.")
+        except OSError as exc:
+            raise RuntimeError(
+                "torrent download completed, but files could not be copied "
+                f"from {source_dir} to {client_dir}: {exc}"
+            ) from exc
 
 
 class VerifyWorker:
