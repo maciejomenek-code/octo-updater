@@ -125,7 +125,7 @@ verification/updates.
   a fine-grained GitHub token with **Contents: read-only** access to the private
   addon repositories you want to install. Save it as plain text in
   `github_token.txt` inside the updater's app-data directory
-  (`%LOCALAPPDATA%\\OctoUpdater\\github_token.txt` on Windows). On Linux
+  (`%LOCALAPPDATA%\OctoUpdater\github_token.txt` on Windows). On Linux
   under Wine, this is inside the Wine prefix's
   `drive_c/users/<Wine-user>/AppData/Local/OctoUpdater/` directory. Restrict
   the file to your user on Linux with `chmod 600 github_token.txt`.
@@ -160,7 +160,7 @@ Launch Octo Updater through Lutris as usual. For private GitHub addons, put
 if it does not exist and restrict the token file on the Linux host:
 
 ```bash
-chmod 600 "$WINEPREFIX/drive_c/users/<Wine-user>/AppData/Local/OctoUpdater/github_token.txt"
+find "$WINEPREFIX/drive_c/users" -path '*/AppData/Local/OctoUpdater/github_token.txt' -exec chmod 600 {} \\;
 ```
 
 The updater reads the file directly under Wine. No separate launcher,
