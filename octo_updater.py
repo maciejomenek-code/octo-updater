@@ -2402,12 +2402,29 @@ def _github_api_headers() -> dict:
 
 
 def _api_json(url: str, timeout=10, headers=None):
-    request_headers = {"User-Agent": UA}
+    # Gitea API requests run behind the /git reverse-proxy prefix on octowow.st.
+    # Ask explicitly for JSON rather than relying on proxy content negotiation.
+    request_headers = {"User-Agent": UA, "Accept": "application/json"}
     if headers:
         request_headers.update(headers)
     req = urllib.request.Request(url, headers=request_headers)
     with secure_urlopen(req, timeout=timeout) as r:
-        return json.load(r)
+        body = r.read()
+        if not body.strip():
+            raise RuntimeError(
+                f"Empty API response from {url} "
+                f"(HTTP {r.status}, Content-Type: "
+                f"{r.headers.get('Content-Type', 'unknown')})")
+        try:
+            return json.loads(body)
+        except json.JSONDecodeError as e:
+            content_type = r.headers.get("Content-Type", "unknown")
+            preview = body[:160].decode("utf-8", errors="replace").replace(
+                "\n", " ").replace("\r", " ")
+            raise RuntimeError(
+                f"API returned non-JSON data from {url} "
+                f"(HTTP {r.status}, Content-Type: {content_type}; "
+                f"response starts: {preview!r})") from e
 
 
 def _github_archive(owner: str, repo: str, sha: str) -> bytes:
