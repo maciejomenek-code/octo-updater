@@ -2420,7 +2420,7 @@ def _api_json(url: str, timeout=10, headers=None):
         except json.JSONDecodeError as e:
             content_type = r.headers.get("Content-Type", "unknown")
             preview = body[:160].decode("utf-8", errors="replace").replace(
-                "\\n", " ").replace("\\r", " ")
+                "\n", " ").replace("\r", " ")
             raise RuntimeError(
                 f"API returned non-JSON data from {url} "
                 f"(HTTP {r.status}, Content-Type: {content_type}; "
